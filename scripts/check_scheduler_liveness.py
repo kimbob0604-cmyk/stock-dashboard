@@ -286,17 +286,23 @@ def gdb():
 server._get_db = gdb
 today = server.now_kst().strftime("%Y-%m-%d")
 server._ops_set(server._closing_brief_key(), today)
-server._ops_set(server._POST_CLOSE_KEY, f"{today}:summary,flow")
+server._ops_set(server._POST_CLOSE_KEY, f"{today}:flow")
 with server.app.test_client() as c:
     ps = c.get("/api/ops/post_close/status").get_json()
-want(ps["closing_brief_sent"] is True and ps["post_close_done"] == ["summary", "flow"]
-     and ps["post_close_left"] == ["revision", "agent"]
+want(ps["closing_brief_sent"] is True and ps["post_close_done"] == ["flow"]
+     and ps["post_close_left"] == ["revision"]
      and ps["marks"][server._POST_CLOSE_KEY]["updated_at"],
      "/api/ops/post_close/status: 시황 보냄·알림 끝낸 것/남은 것·기록 시각")
-server._ops_set(server._POST_CLOSE_KEY, "2026-01-02:summary,flow,revision,agent")
+server._ops_set(server._POST_CLOSE_KEY, "2026-01-02:flow,revision")
 with server.app.test_client() as c:
     ps = c.get("/api/ops/post_close/status").get_json()
-want(ps["post_close_done"] == [] and len(ps["post_close_left"]) == 4, "다른 날 표시는 오늘 것으로 치지 않는다")
+want(ps["post_close_done"] == [] and len(ps["post_close_left"]) == 2, "다른 날 표시는 오늘 것으로 치지 않는다")
+# 2026-11-30 전에 찍힌 옛 키(summary·agent)가 섞여 있어도 남은 두 알림만 본다
+server._ops_set(server._POST_CLOSE_KEY, f"{today}:summary,flow,revision,agent")
+with server.app.test_client() as c:
+    ps = c.get("/api/ops/post_close/status").get_json()
+want(ps["post_close_done"] == ["flow", "revision"] and ps["post_close_left"] == [],
+     "옛 표시(summary·agent 포함)도 수급·리비전 완료로 읽는다")
 server._scheduler = None
 
 print(f"\n{'실패 ' + str(len(FAIL)) + '개' if FAIL else '모두 통과'}")
