@@ -6876,6 +6876,7 @@ def alert_revision_signals() -> bool:
 
 
 def alert_morning_briefing():
+    # 08:30 예약은 2026-11-30 에 뺐다 — 07:30 아침 브리핑(send_morning_brief)에 합쳤다.
     try:
         today_kst = now_kst().strftime("%Y-%m-%d")
         lines = [f"📊 <b>오늘의 시황 브리핑</b> ({today_kst})", ""]
@@ -6954,8 +6955,16 @@ def _record_alert(code: str, alert_type: str, detail: str = ""):
         pass
 
 
+# 발굴 신규 진입·스코어 급상승 텔레그램 발송 스위치. 2026-11-30 에 껐다(장중 5분마다
+# 울려 알림이 너무 많았다 — 사용자 요청). 계산·이력 기록·prev 저장은 그대로 돈다.
+_DISCOVERY_TG_ENABLED = False
+
+
 def alert_discovery_new_entries(market: str = "kr"):
-    """Stage 2 완료 후 호출: 신규 진입 + 스코어 급상승 감지 → 텔레그램."""
+    """Stage 2 완료 후 호출: 신규 진입 + 스코어 급상승 감지 → 텔레그램.
+
+    텔레그램 발송은 _DISCOVERY_TG_ENABLED 가 켜져 있을 때만 한다(지금은 꺼짐).
+    """
     try:
         cur_file = BASE_DIR / "cache" / f"discover_{market}_stage2.json"
         prev_file = BASE_DIR / "cache" / f"discover_{market}_stage2_prev.json"
@@ -7014,7 +7023,8 @@ def alert_discovery_new_entries(market: str = "kr"):
                         lines.append(f"   🏷 {', '.join(tags[:3])}")
                     _record_alert(it["code"], "new_entry", f"top20 진입 {it['total_score']}점")
                 lines.append(f"\n⏰ {now_kst().strftime('%H:%M')}")
-                send_telegram("\n".join(lines))
+                if _DISCOVERY_TG_ENABLED:
+                    send_telegram("\n".join(lines))
                 msgs_sent += 1
 
         # ── 2. 스코어 급상승 (±15점 이상) ──
@@ -7044,7 +7054,8 @@ def alert_discovery_new_entries(market: str = "kr"):
                         lines.append(f"   🏷 {', '.join(tags[:3])}")
                     _record_alert(it["code"], "score_surge", f"+{diff}점 ({prev_sc}→{it['total_score']})")
                 lines.append(f"\n⏰ {now_kst().strftime('%H:%M')}")
-                send_telegram("\n".join(lines))
+                if _DISCOVERY_TG_ENABLED:
+                    send_telegram("\n".join(lines))
                 msgs_sent += 1
 
         # prev 저장 (다음 비교용)
@@ -7093,7 +7104,35 @@ def alert_watchlist_price():
 
 
 # ── 알림 4: 관심종목 신규 리포트 ──
+def _report_alert_key(r: dict) -> str:
+    """리포트 한 건을 가리키는 alert_history.detail 값. 네이버 nid 가 있으면 그것."""
+    if r.get("nid"):
+        return f"nid:{r['nid']}"
+    return f"{r.get('date','')}|{r.get('broker','')}|{r.get('title','')}"[:200]
+
+
+def _report_alert_sent(code: str, key: str) -> bool:
+    """이 리포트를 이미 보냈는지(alert_history, alert_type='new_report')."""
+    if not (_SQLITE_OK and USE_SQLITE):
+        return False
+    try:
+        with _get_db() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM alert_history WHERE code=? AND alert_type='new_report' "
+                "AND detail=? LIMIT 1", (code, key)).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
 def alert_new_reports():
+    """평일 10:00 — 관심종목의 **오늘 날짜** 리포트를 보낸다. 보낸 리포트는 다시 안 보낸다.
+
+    네이버 기업분석 목록(_scrape_naver_research_list)의 date 는 'YY.MM.DD'
+    (예: 26.11.30)다. 예전에는 '%y.%m' 앞부분만 맞춰 이번 달 리포트 전부를 매일
+    다시 보냈다(2026-11-30 수정). 보낸 리포트는 alert_history 에
+    alert_type='new_report' · detail=nid 로 적는다(7일 보관 — 오늘 것만 보내므로 충분).
+    """
     try:
         watchlist = _load_server_watchlist()
         if not watchlist:
@@ -7103,24 +7142,32 @@ def alert_new_reports():
         if not reports_file.exists():
             return
         data = json.loads(reports_file.read_text(encoding="utf-8"))
-        today_prefix = now_kst().strftime("%y.%m")  # 26.04
+        today_str = now_kst().strftime("%y.%m.%d")  # 26.11.30
         matched = []
         for r in data.get("reports") or []:
-            if r.get("stock_code") in wl_codes:
-                d = r.get("date") or ""
-                if d.startswith(today_prefix):
-                    matched.append(r)
+            code = r.get("stock_code")
+            if code not in wl_codes:
+                continue
+            if (r.get("date") or "").strip() != today_str:
+                continue
+            if _report_alert_sent(code, _report_alert_key(r)):
+                continue
+            matched.append(r)
         if matched:
             lines = ["📑 <b>관심종목 신규 리포트</b>", ""]
             for r in matched[:5]:
                 lines.append(f"• <b>{r.get('stock_name')}</b> — {r.get('title','')}")
                 lines.append(f"   {r.get('broker','')} · {r.get('date','')}")
-            send_telegram("\n".join(lines))
+            if send_telegram("\n".join(lines)):
+                for r in matched[:5]:
+                    _record_alert(r.get("stock_code"), "new_report", _report_alert_key(r))
     except Exception as exc:
         log.warning("alert_new_reports: %s", exc)
 
 
 # ── 알림 6: 새벽 5:30 익일 시장 예측 (미국 옵션 + 야간선물 + 매크로) ──
+# 05:30 예약은 2026-11-30 에 뺐다 — 07:30 아침 브리핑(send_morning_brief)에 합쳤다.
+# /api/telegram/briefing_test 수동 테스트만 부른다.
 def alert_overnight_prediction():
     """
     새벽 5:30 (미국장 마감 직후) 종합 예측 브리핑.
@@ -7300,7 +7347,7 @@ def _refresh_global_data_periodic():
     log.info("[자동갱신] 완료")
 
 
-# ── 알림 5: 장 마감 요약 (평일 16:00 — send_post_close_alerts 가 부른다) ──
+# ── 알림 5: 장 마감 요약 — 2026-11-30 에 16:00 묶음에서 뺐다(지금은 부르는 곳이 없다) ──
 def alert_closing_summary() -> bool:
     """보냈으면 True. 실패면 False — 캐치업이 다시 부른다."""
     try:
@@ -7908,9 +7955,21 @@ def _startup():
 
         # Phase 23: 텔레그램 알림 스케줄 (토큰 있을 때만)
         if os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"):
-            _scheduler.add_job(alert_morning_briefing, "cron",
-                               day_of_week="mon-fri", hour=8, minute=30,
-                               id="tg_morning")
+            # 아침 브리핑 한 통 (평일 07:30 — 2026-11-30 사용자 요청). 예전에는
+            #   05:30 익일 예측 · 06:10 미국 장마감 시황 · 08:30 오늘의 시황
+            #   세 통이 따로 나갔다. 간밤 미국장·국내 영향·매크로·야간선물·
+            #   일정을 한 통으로 합쳤다(send_morning_brief 설명 참고).
+            # 07:30 에 자고 있었으면 morning_brief_catchup 이 09:00 전까지 보낸다.
+            _scheduler.add_job(send_morning_brief, "cron",
+                               day_of_week="mon-fri",
+                               hour=_MORNING_BRIEF_HHMM[0],
+                               minute=_MORNING_BRIEF_HHMM[1],
+                               id="tg_morning_brief", max_instances=1,
+                               misfire_grace_time=1800)
+            _scheduler.add_job(morning_brief_catchup, "cron",
+                               day_of_week="mon-fri", hour="7-8", minute="5,15,25,35,45,55",
+                               id="morning_brief_catchup", max_instances=1,
+                               misfire_grace_time=600)
             _scheduler.add_job(alert_watchlist_price, "cron",
                                day_of_week="mon-fri", hour="9-14", minute="0,30",
                                id="tg_watchlist")
@@ -7946,8 +8005,9 @@ def _startup():
                                id="tg_closing_summary", max_instances=1,
                                misfire_grace_time=1800)
             # 장 끝난 뒤 나머지 텔레그램도 전부 같은 16:00 (2026-10-08 사용자 요청).
-            #   장 마감 요약 15:40 · 수급 시그널 19:30 · 리비전 18:30 · AI 추천 15:45
+            #   수급 시그널 19:30 · 리비전 18:30
             #   → 한 잡이 정해진 순서로 보낸다(send_post_close_alerts 설명 참고).
+            #   장 마감 요약·AI 추천은 2026-11-30 에 뺐다(시황과 겹침 · 알림 줄이기).
             #   시황이 먼저 나간 뒤에 보낸다. 잠들어 놓치면 closing_brief_catchup 이
             #   시황과 함께 잡는다(알림별로 보냈는지 적어 둔다).
             # 시각은 시황과 같은 _CLOSING_BRIEF_HHMM 에서 온다. 16:00 에는 시황·
@@ -7982,18 +8042,12 @@ def _startup():
                                day_of_week="mon-fri", hour="16-20", minute="5,35",
                                id="closing_brief_catchup", max_instances=1,
                                misfire_grace_time=1800)
-            # 미국 장마감 시황 (KST 06:10 — 미국 월~금 마감 = KST 화~토)
-            _scheduler.add_job(send_us_market_summary_telegram, "cron",
-                               day_of_week="tue-sat", hour=6, minute=10,
-                               id="tg_us_market_summary", max_instances=1)
+            # 미국 장마감 시황(06:10)·익일 예측(05:30) 예약은 2026-11-30 에 뺐다 —
+            # 07:30 아침 브리핑(send_morning_brief) 한 통에 합쳤다.
             # Phase 24 Step 3: 새벽 5:00 브리핑 데이터 갱신
             _scheduler.add_job(_refresh_briefing_data, "cron",
                                day_of_week="tue-sat", hour=5, minute=0,
                                id="tg_briefing_refresh", max_instances=1)
-            # Phase 24 Step 3: 새벽 5:30 익일 예측 브리핑 (화~토, 월요일 제외)
-            _scheduler.add_job(alert_overnight_prediction, "cron",
-                               day_of_week="tue-sat", hour=5, minute=30,
-                               id="tg_overnight")
             # Phase 24 Step 3: 밤 22:00 미국장 시작 전 옵션 캐시 무효화
             _scheduler.add_job(refresh_us_options_signal, "cron",
                                day_of_week="mon-fri", hour=22, minute=0,
@@ -8016,6 +8070,13 @@ def _startup():
                            name="closing-brief-catchup").start()
             except Exception as exc:                          # noqa: BLE001
                 log.debug("[장마감시황] 부팅 캐치업 기동 실패: %s", exc)
+            # 아침 브리핑도 같다 — 07:30 에 자고 있다 깨어났으면 09:00 전까지 보낸다.
+            try:
+                import threading as _th
+                _th.Thread(target=morning_brief_catchup, daemon=True,
+                           name="morning-brief-catchup").start()
+            except Exception as exc:                          # noqa: BLE001
+                log.debug("[아침 브리핑] 부팅 캐치업 기동 실패: %s", exc)
             log.info("[텔레그램] 알림 스케줄 등록 완료")
         else:
             log.info("[텔레그램] 토큰 미설정 — 알림 비활성화")
@@ -8144,9 +8205,9 @@ def _startup():
                            misfire_grace_time=600)
 
         # ── AI 에이전트 파이프라인 ──
-        #   08:45 장 시작 전 — 돌리고 바로 보낸다.
-        #   15:45 장 마감 후 — 돌려 두기만 한다. 발송은 16:00 send_post_close_alerts.
-        #         (예전엔 15:45 에 바로 보냈다. 장 끝난 뒤 텔레그램은 전부 16:00.)
+        #   08:45 장 시작 전 — 돌리기만 한다(결과는 대시보드 /api/agent/result).
+        #   15:45 장 마감 후 — 돌리기만 한다.
+        #   텔레그램 발송은 둘 다 2026-11-30 에 껐다(알림 줄이기 — 사용자 요청).
         _scheduler.add_job(agent_run_and_send, "cron",
                            day_of_week="mon-fri", hour=8, minute=45,
                            id="agent_pipeline", max_instances=1)
@@ -8154,7 +8215,7 @@ def _startup():
                            day_of_week="mon-fri", hour=15, minute=45,
                            id="agent_pipeline_close", max_instances=1,
                            misfire_grace_time=600)
-        log.info("[Agent] 파이프라인 자동 실행 스케줄 등록 (08:45 발송, 15:45 준비 → 16:00 발송)")
+        log.info("[Agent] 파이프라인 자동 실행 스케줄 등록 (08:45 · 15:45 실행, 텔레그램 발송 없음)")
 
         # ── 데이터 유지보수 cron ──
         _scheduler.add_job(mark_etf_stocks, "cron",
@@ -15536,7 +15597,8 @@ def _ensure_us_data_for_summary() -> None:
 
 
 def send_us_market_summary_telegram():
-    """미국 장마감 시황 텔레그램 발송 (KST 06:10 cron)."""
+    """미국 장마감 시황 텔레그램 발송. 06:10 예약은 2026-11-30 에 뺐다 — 핵심만
+    07:30 아침 브리핑(send_morning_brief)에 들어간다."""
     try:
         _ensure_us_data_for_summary()
     except Exception:
@@ -15562,6 +15624,247 @@ def send_us_market_summary_telegram():
     if len(msg) > 4000:
         msg = msg[:3990] + "\n…(생략)"
     send_telegram(msg)
+
+
+# ── 아침 브리핑 (평일 07:30) ─────────────────────────────────────────────
+# 2026-11-30 사용자 요청으로 아침 텔레그램 세 통을 한 통으로 합쳤다.
+#   예전  05:30 익일 예측(alert_overnight_prediction) · 06:10 미국 장마감 시황
+#         (send_us_market_summary_telegram, 8섹션 4,000자) · 08:30 오늘의 시황
+#         (alert_morning_briefing)
+#   지금  07:30 아침 브리핑 한 통 — 간밤 미국장 핵심 · 오늘 국내 영향 · 매크로 4개
+#         · 야간선물/코스피200 · 오늘 주요 일정. 1,500자 안팎, 핵심 숫자는 굵게.
+# 옛 함수는 남겨 둔다(수동 테스트 API 가 부른다). 데이터 준비 잡(05:00
+# _refresh_briefing_data · 05:50 _daily_us_market_build · 22:00 옵션)은 그대로다.
+_MORNING_BRIEF_HHMM = (7, 30)
+# 이 시각을 넘겨 깨어나면 보내지 않는다 — 장이 열리면 아침 브리핑의 쓸모가 끝난다.
+_MORNING_BRIEF_DEADLINE_HHMM = (9, 0)
+# 오늘 보냈는지 적는 ops_state 키(값 = 발송일). 장마감 시황과 같은 방식이다.
+_MORNING_BRIEF_KEY = "morning_brief_sent"
+# 07:30 cron · 10분 캐치업 · 부팅 캐치업 · 수동 트리거가 겹치면 하나만 돈다.
+_MORNING_BRIEF_LOCK = threading.Lock()
+_MORNING_MACRO_NAMES = ("USD/KRW", "미국 10년물", "WTI 원유", "VIX")
+_WEEKDAY_KR = "월화수목금토일"
+
+
+def _morning_us_session_label(now=None) -> str:
+    """미국장 섹션 제목. 월요일 아침에는 간밤 미국장이 없다 — 지난 금요일 장이라고 적는다."""
+    now = now or now_kst()
+    d = now.date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    if now.weekday() == 0:
+        return f"지난 금요일({d.strftime('%m/%d')}) 미국장"
+    return f"간밤 미국장 ({d.strftime('%m/%d')} {_WEEKDAY_KR[d.weekday()]})"
+
+
+def _bold_pct(text: str) -> str:
+    """이미 이스케이프한 문자열에서 +1.23% · -0.5% 같은 등락률을 굵게."""
+    return re.sub(r"([+-]\d[\d,]*(?:\.\d+)?%)", r"<b>\1</b>", text)
+
+
+def _prepare_morning_brief_inputs() -> None:
+    """보내기 직전에 입력을 채운다. Render 가 05:00~05:50 에 자고 있었으면 그
+    준비 잡들이 안 돌았다 — 비었거나 묵은 것만 다시 받는다. 실패해도 보낸다."""
+    try:
+        _ensure_us_data_for_summary()
+    except Exception as exc:                                  # noqa: BLE001
+        log.warning("[아침 브리핑] 미국 데이터 준비 실패: %s", exc)
+    if not _read_fresh_json(BASE_DIR / "cache" / "macro_data.json", 6 * 60):
+        _call_api_internal("/api/macro")
+    if not _read_fresh_json(BASE_DIR / "cache" / "night_futures.json", 180):
+        _call_api_internal("/api/night_futures")
+
+
+def build_morning_brief_text(*, catchup: bool = False, now=None) -> str:
+    """아침 브리핑 본문(텔레그램 HTML). 캐시가 없거나 빌더가 실패해도 예외 없이
+    빈 섹션을 건너뛴 본문을 돌려준다. 미국장 부분은 build_us_market_summary 를 쓴다."""
+    from html import escape as _esc
+    now = now or now_kst()
+    today_kst = now.strftime("%Y-%m-%d")
+    head = f"☀️ <b>아침 브리핑</b> · {now.strftime('%m/%d')}({_WEEKDAY_KR[now.weekday()]})"
+    if catchup:
+        head += " <i>(지연 발송)</i>"
+    lines = [head, ""]
+
+    # ── 1. 미국장 핵심 — 지수 · 특징주 · Mag7 한 줄 ──
+    try:
+        us = build_us_market_summary()
+    except Exception as exc:                                  # noqa: BLE001
+        log.warning("[아침 브리핑] 미국 시황 빌드 실패: %s", exc)
+        us = {}
+    secs = {s.get("title"): s for s in (us.get("sections") or [])}
+    us_lines = []
+    for it in (secs.get("🇺🇸 미국 지수") or {}).get("items") or []:
+        m = re.match(r"^(?P<n>.+?) (?P<v>[\d,]+\.\d+)(?: (?P<c>[+-][\d.]+%))?"
+                     r" <i>\((?P<t>[^)]*)\)</i>$", it)
+        if not m:
+            us_lines.append(it)                    # 빌더가 적은 실패 줄(이미 HTML)
+            continue
+        live = " <i>(현재)</i>" if m.group("t").endswith("현재") else ""
+        chg = f" <b>{m.group('c')}</b>" if m.group("c") else ""
+        us_lines.append(f"{_esc(m.group('n'))} {m.group('v')}{chg}{live}")
+    movers = []                                # 급등 3 · 급락 2, 한 줄씩
+    for sub in (secs.get("⚡ 특징주") or {}).get("subsections") or []:
+        up = sub.get("subtitle", "").startswith("🔺")
+        picked = []
+        for it in (sub.get("items") or [])[:3 if up else 2]:
+            m = re.match(r"^\s*(?P<n>.+?) \((?P<code>[^)]+)\) (?P<c>[+-][\d.]+%)", it)
+            if not m:
+                continue
+            name = m.group("n") if len(m.group("n")) <= 16 else m.group("code")
+            picked.append(f"<b>{_esc(name)}</b> {m.group('c')}")
+        if picked:
+            movers.append(("🔺 " if up else "🔻 ") + " · ".join(picked))
+    mag = []
+    for it in (secs.get("🏆 Mag7") or {}).get("items") or []:
+        m = re.search(r"([A-Z]{1,5}) \$[\d,.]+ ([+-][\d.]+)%", it)
+        if m:
+            mag.append(f"{m.group(1)} {m.group(2)}%")
+    if us_lines or movers or mag:
+        lines.append(f"🇺🇸 <b>{_morning_us_session_label(now)}</b>")
+        lines.extend(us_lines)
+        lines.extend(movers)
+        if mag:
+            lines.append("<b>Mag7</b> " + " · ".join(mag))
+        lines.append("")
+
+    # ── 2. 오늘 국내 영향 (야간선물 줄은 4번에서 따로) ──
+    dom = [it for it in (secs.get("🇰🇷 내일 국내 영향") or {}).get("items") or []
+           if not str(it).startswith("코스피200 야간선물")]
+    if dom:
+        lines.append("🇰🇷 <b>오늘 국내 영향</b>")
+        # 빌더는 06시대 미국 시황용이라 '내일' 로 적는다 — 아침에는 오늘이다.
+        lines.extend(f"• {_bold_pct(_esc(str(it).replace('→ 내일 ', '→ 오늘 ')))}"
+                     for it in dom)
+        lines.append("")
+
+    # ── 3. 주요 매크로 4개 ──
+    macro = _read_fresh_json(BASE_DIR / "cache" / "macro_data.json", 24 * 60) or {}
+    by_name = {it.get("name"): it for it in macro.get("items") or [] if isinstance(it, dict)}
+    mac = []
+    for name in _MORNING_MACRO_NAMES:
+        it = by_name.get(name)
+        if not it:
+            continue
+        try:
+            val = f"{float(it.get('value')):,.2f}"
+        except (TypeError, ValueError):
+            val = _esc(str(it.get("value")))
+        p = it.get("change_pct")
+        chg = f" ({'+' if (p or 0) >= 0 else ''}{p}%)" if p is not None else ""
+        mac.append(f"{_esc(name)} <b>{val}</b>{chg}")
+    if mac:
+        lines.append("📊 <b>주요 매크로</b>")
+        for i in range(0, len(mac), 2):
+            lines.append(" · ".join(mac[i:i + 2]))
+        lines.append("")
+
+    # ── 4. 야간선물 / 코스피200 ──
+    nf = _read_fresh_json(BASE_DIR / "cache" / "night_futures.json", 6 * 60) or {}
+    if nf.get("night_close") is not None:
+        src = str(nf.get("source") or "")
+        label = "코스피200 지수" if src.startswith("yfinance") else "코스피200 야간선물"
+        p = nf.get("change_pct")
+        chg = f" (<b>{'+' if (p or 0) >= 0 else ''}{p}%</b>)" if p is not None else ""
+        lines.append(f"🌙 <b>{label}</b> {nf['night_close']}{chg}")
+        if nf.get("signal"):
+            lines.append(f"• {_esc(str(nf['signal']))}")
+        lines.append("")
+
+    # ── 5. 오늘 주요 일정 (high impact) ──
+    events = None
+    try:
+        cal = _call_api_internal("/api/calendar/economic")
+        if cal and isinstance(cal.get("events"), list):
+            events = cal["events"]
+    except Exception as exc:                                  # noqa: BLE001
+        log.debug("[아침 브리핑] 일정 API: %s", exc)
+    if events is None:
+        try:
+            import glob as _glob
+            files = sorted(_glob.glob(str(BASE_DIR / "cache" / "economic_calendar_*.json")),
+                           reverse=True)
+            if files:
+                events = json.loads(open(files[0], encoding="utf-8").read()).get("events")
+        except Exception as exc:                              # noqa: BLE001
+            log.debug("[아침 브리핑] 일정 캐시: %s", exc)
+    todays = [e for e in (events or [])
+              if e.get("date") == today_kst and e.get("impact") == "high"]
+    lines.append("📅 <b>오늘 주요 일정</b>")
+    if todays:
+        for e in todays[:5]:
+            lines.append(f"🔴 {_esc(str(e.get('time') or '—'))} {_esc(str(e.get('country_kr') or ''))} "
+                         f"<b>{_esc(str(e.get('event_kr') or e.get('event') or ''))}</b>")
+    elif events is None:
+        lines.append("<i>일정을 못 받았다</i>")
+    else:
+        lines.append("high impact 지표 없음")
+    lines.append("")
+    lines.append(f"⏰ {now_kst().strftime('%H:%M')} KST")
+    return "\n".join(lines)
+
+
+def send_morning_brief(*, catchup: bool = False) -> bool:
+    """아침 브리핑 한 통을 보낸다 (평일 07:30 cron + 밀리면 캐치업).
+
+    **하루 한 번만 나간다.** 보낸 날짜를 ops_state(_MORNING_BRIEF_KEY)에 적고,
+    cron 과 캐치업이 같은 날 두 번 부르면 뒤엣것은 조용히 돌아간다. 보낸 뒤
+    표시를 곧바로 Gist 로 백업한다 — 장마감 시황과 같은 이유(재배포로 표시만
+    사라지면 캐치업이 또 보낸다).
+
+    Returns: 이번 호출로 보냈으면 True.
+    """
+    if not _MORNING_BRIEF_LOCK.acquire(blocking=False):
+        log.info("[아침 브리핑] 다른 쪽에서 보내는 중 — 건너뛴다 (catchup=%s)", catchup)
+        return False
+    try:
+        today = now_kst().strftime("%Y-%m-%d")
+        if str(_ops_get(_MORNING_BRIEF_KEY, "")) == today:
+            log.info("[아침 브리핑] %s 는 이미 보냈다 — 건너뛴다 (catchup=%s)", today, catchup)
+            return False
+        try:
+            _prepare_morning_brief_inputs()
+        except Exception as exc:                              # noqa: BLE001
+            log.warning("[아침 브리핑] 입력 준비 실패: %s", exc)
+        msg = build_morning_brief_text(catchup=catchup)
+        if not send_telegram_long(msg):
+            log.warning("[아침 브리핑] 발송 실패 — 다음 캐치업이 다시 보낸다")
+            return False
+        _ops_set(_MORNING_BRIEF_KEY, today)
+        try:
+            from db_backup import backup_db as _bk
+            r = _bk()
+            log.info("[아침 브리핑] 발송 표시 백업: %s",
+                     "ok" if r.get("ok") else r.get("reason"))
+        except Exception as exc:                              # noqa: BLE001
+            log.warning("[아침 브리핑] 발송 표시 백업 실패: %s", exc)
+        log.info("[아침 브리핑] %s 발송 완료 (%d자, catchup=%s)", today, len(msg), catchup)
+        return True
+    finally:
+        _MORNING_BRIEF_LOCK.release()
+
+
+def morning_brief_catchup() -> bool:
+    """밀린 아침 브리핑을 뒤늦게라도 보낸다 — closing_brief_catchup 과 같은 틀.
+
+    Render 무료 플랜이 07:30 에 자고 있었으면 cron 이 돌지 않는다. 부팅 직후와
+    07:05~08:55 10분 간격 cron 이 부른다. 평일 07:30 ~ 09:00(장 시작) 사이,
+    아직 안 보낸 날에만 보낸다.
+    """
+    now = now_kst()
+    if now.weekday() >= 5:
+        return False
+    hm = (now.hour, now.minute)
+    if hm < _MORNING_BRIEF_HHMM or hm >= _MORNING_BRIEF_DEADLINE_HHMM:
+        return False
+    if str(_ops_get(_MORNING_BRIEF_KEY, "")) == now.strftime("%Y-%m-%d"):
+        return False
+    log.info("[아침 브리핑] 밀린 발송을 지금 보낸다 (%s)", now.strftime("%H:%M"))
+    try:
+        return send_morning_brief(catchup=True)
+    except Exception as exc:                                  # noqa: BLE001
+        log.warning("[아침 브리핑] 캐치업 실패: %s", exc)
+        return False
 
 
 def send_market_summary_telegram(header: str | None = None):
@@ -15840,9 +16143,11 @@ def closing_brief_catchup() -> bool:
 
 
 # ── AI 에이전트 파이프라인 ──
-# 아침(08:45)은 돌리고 바로 보낸다. 장 마감 뒤에는 15:45 에 돌려 두기만 하고
-# 16:00 에 send_post_close_alerts 가 보낸다 — 장 끝난 뒤 텔레그램은 전부 16:00.
-# 동시에 둘이 돌지 않게 락을 건다(16:00 에 15:45 실행이 아직 안 끝났으면 기다린다).
+# 아침(08:45)·장 마감 뒤(15:45) 둘 다 돌리기만 한다 — 결과는 대시보드가 읽는다
+# (cache/agent_result_latest.json · /api/agent/result). 텔레그램 발송은
+# 2026-11-30 에 껐다(알림 줄이기 — 사용자 요청). _send_agent_close_picks 는
+# 지금 예약에서 부르지 않는다.
+# 동시에 둘이 돌지 않게 락을 건다.
 _AGENT_RUN_LOCK = threading.Lock()
 _AGENT_CLOSE_PICKS: dict = {"date": None, "result": None}
 
@@ -15881,12 +16186,16 @@ def _send_agent_picks(result) -> bool:
 
 
 def agent_run_and_send() -> None:
-    """평일 08:45 — 장 시작 전 추천. 돌리고 바로 보낸다."""
-    _send_agent_picks(_run_agent_pipeline())
+    """평일 08:45 — 장 시작 전 추천. **돌리기만 한다** — 결과는 대시보드가 쓴다.
+
+    텔레그램 발송은 2026-11-30 에 껐다(알림 줄이기 — 사용자 요청). 잡 이름은
+    예약·수동 트리거(/api/ops/cron/trigger)와 맞추려고 그대로 둔다.
+    """
+    _run_agent_pipeline()
 
 
 def agent_prepare_close() -> None:
-    """평일 15:45 — 장 마감 후 추천을 **만들어만 둔다.** 발송은 16:00."""
+    """평일 15:45 — 장 마감 후 추천을 **만들어만 둔다.** 텔레그램 발송은 없다(2026-11-30)."""
     result = _run_agent_pipeline()
     if result is not None:
         _AGENT_CLOSE_PICKS.update(date=now_kst().strftime("%Y-%m-%d"),
@@ -15894,7 +16203,8 @@ def agent_prepare_close() -> None:
 
 
 def _send_agent_close_picks() -> bool:
-    """16:00 — 15:45 에 만들어 둔 추천을 보낸다. 없으면(그 시각에 자고 있었거나
+    """(2026-11-30 부터 16:00 묶음에서 뺐다 — 지금은 부르는 곳이 없다.)
+    16:00 — 15:45 에 만들어 둔 추천을 보낸다. 없으면(그 시각에 자고 있었거나
     재시작) 지금 돌려서 보낸다. 실행이 실패하면 아무것도 안 보내고 False."""
     today = now_kst().strftime("%Y-%m-%d")
     with _AGENT_RUN_LOCK:                 # 15:45 실행이 아직 돌면 끝나기를 기다린다
@@ -15911,7 +16221,9 @@ def _send_agent_close_picks() -> bool:
 # 장 끝난 뒤 알림을 **알림별로** 오늘 보냈는지 적는다. 값은 "YYYY-MM-DD:키,키".
 # 하나만 실패한 날은 캐치업이 그것만 다시 보낸다. ops_state 는 Gist 로 백업된다.
 _POST_CLOSE_KEY = "post_close_sent"
-_POST_CLOSE_STEP_KEYS = ("summary", "flow", "revision", "agent")
+# 장 마감 요약(summary)·AI 추천(agent)은 2026-11-30 에 뺐다 — 옛 표시에 그 키가
+# 남아 있어도 _post_close_done 이 그대로 읽고, 완료 판정은 아래 둘만 본다.
+_POST_CLOSE_STEP_KEYS = ("flow", "revision")
 # 16:00 cron · 30분 캐치업 · 부팅 캐치업 · 수동 트리거가 겹치면 하나만 돈다.
 _POST_CLOSE_LOCK = threading.Lock()
 
@@ -15935,8 +16247,11 @@ def send_post_close_alerts(*, catchup: bool = False) -> bool:
     """장마감 시황 말고 **장 끝난 뒤 나가는 나머지 텔레그램을 16:00 에 보낸다.**
 
     2026-10-08 사용자 요청: "장 끝나고 16:00 으로 바꿔. 모든 시간대가 다 16:00 으로."
-    예전 시각 — 장 마감 요약 15:40 · AI 추천 15:45 · 리비전 18:30 · 수급 시그널 19:30.
+    예전 시각 — 리비전 18:30 · 수급 시그널 19:30.
     시각은 장마감 시황과 같은 _CLOSING_BRIEF_HHMM 에서 온다.
+
+    2026-11-30 에 장 마감 요약(지수가 시황과 겹침 + 발굴 TOP5)과 AI 에이전트
+    추천을 뺐다(알림 줄이기 — 사용자 요청). 남은 순서: 시황 → 수급 시그널 → 리비전.
 
     **시황이 먼저다.** 시작하자마자 send_closing_market_summary 를 부른다 —
     같은 16:00 cron(tg_closing_summary)이 보내는 중이면 끝날 때까지 기다리고,
@@ -15947,13 +16262,12 @@ def send_post_close_alerts(*, catchup: bool = False) -> bool:
     그다음 **정해진 순서로** 보낸다. 무거운 준비는 전부 16:00 전에 끝나 있다
       - 수급(flow_cache)      15:40 flow_batch (+ 시황이 한 번 더 받는다)
       - 리비전 계산           14:30 consensus_snapshot_and_revisions
-      - AI 추천               15:45 agent_prepare_close
 
     **알림마다 오늘 끝냈는지 ops_state 에 적는다.** 끝낸 것은 다시 안 보내고,
     실패한 것만 다음 캐치업(closing_brief_catchup — 부팅 직후 · 16:05~20:35
     30분 간격)이 다시 보낸다. 하나가 실패해도 나머지는 보낸다.
 
-    Returns: 네 알림이 오늘 다 끝났으면 True.
+    Returns: 두 알림(수급 시그널 · 리비전)이 오늘 다 끝났으면 True.
     """
     if not _POST_CLOSE_LOCK.acquire(blocking=False):
         log.info("[16:00 알림] 다른 쪽에서 보내는 중 — 건너뛴다 (catchup=%s)", catchup)
@@ -15971,10 +16285,8 @@ def send_post_close_alerts(*, catchup: bool = False) -> bool:
         done = _post_close_done(today)
         before = set(done)
         for key, label, fn in (
-                ("summary", "장 마감 요약", alert_closing_summary),
                 ("flow", "수급 시그널", lambda: alert_flow_signals(scheduled=True)),
-                ("revision", "컨센서스 리비전", alert_revision_signals),
-                ("agent", "AI 에이전트 추천", _send_agent_close_picks)):
+                ("revision", "컨센서스 리비전", alert_revision_signals)):
             if key in done:
                 continue
             try:

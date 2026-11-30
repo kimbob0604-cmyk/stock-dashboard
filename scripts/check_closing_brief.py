@@ -8,9 +8,9 @@ server.py 는 Flask 앱이라 import 하지 않는다(다른 check_*.py 와 같�
   3. 밀리면 캐치업이 보낸다 — 16:00 이후 · 평일 · 아직 안 보낸 날에만.
   4. cron 에 misfire_grace_time 이 있다. 기본값 1초면 정각에 바쁜 날 통째로 날아간다.
   5. 부팅 직후에도 캐치업을 부른다. Render 무료 플랜이 자는 동안은 cron 이 없다.
-  7. 장 끝난 뒤 나머지 텔레그램(장 마감 요약 · 수급 시그널 · 리비전 · AI 추천)도
-     같은 16:00 에 한 잡이 정해진 순서로 보낸다 — 2026-10-08 사용자 요청.
-     입력(컨센서스 스냅샷 · AI 추천 실행)은 16:00 전에 끝난다.
+  7. 장 끝난 뒤 나머지 텔레그램(수급 시그널 · 리비전)도 같은 16:00 에 한 잡이
+     정해진 순서로 보낸다 — 2026-10-08 사용자 요청. 장 마감 요약 · AI 추천은
+     2026-11-30 에 뺐다(알림 줄이기). 입력(컨센서스 스냅샷)은 16:00 전에 끝난다.
   8. 16:00 수급 시그널 · 리비전은 실제 기준일을 적는다(전일 값을 오늘인 척 안 함).
   9. 16:00 에 잠들어 있었으면 캐치업이 시황 → 나머지 순으로 보낸다. 알림별로
      보냈는지 적어 두어 같은 날 두 번 안 보내고, 실패한 것만 다시 보낸다.
@@ -217,7 +217,11 @@ want('hour=15' in ag.group(0) and 'minute=45' in ag.group(0),
      f'에이전트 준비 시각이 15:45 가 아니다 — {ag.group(0)!r}')
 prep = grab(r'\ndef agent_prepare_close\(.*?\n(?=\n\n)', 'agent_prepare_close')
 want('_send_agent_picks' not in prep.group(0) and 'send_agent_telegram' not in prep.group(0),
-     '15:45 에이전트 준비가 텔레그램을 보낸다 — 16:00 에 보내야 한다')
+     '15:45 에이전트 준비가 텔레그램을 보낸다 — 2026-11-30 부터 발송하지 않는다')
+amf = grab(r'\ndef agent_run_and_send\(.*?\n(?=\n\n)', 'agent_run_and_send')
+want('_run_agent_pipeline()' in amf.group(0) and '_send_agent_picks' not in amf.group(0)
+     and 'send_agent_telegram' not in amf.group(0),
+     '08:45 에이전트가 텔레그램을 보낸다 — 2026-11-30 부터 돌리기만 한다')
 am = grab(r'_scheduler\.add_job\(agent_run_and_send.*?\)\n', '08:45 에이전트 cron')
 want('hour=8,' in am.group(0) or 'hour=8\n' in am.group(0) or 'hour=8 ' in am.group(0),
      f'바로 보내는 에이전트 잡이 아침(08시) 말고도 돈다 — {am.group(0)!r}')
@@ -241,7 +245,10 @@ pc_src = grab(r'\n_POST_CLOSE_KEY = .*?\n(?=\n\n# ── 데이터 정합성 워
               '_POST_CLOSE_KEY ~ send_post_close_alerts').group(0)
 cb_src = grab(r'\ndef closing_brief_catchup\(.*?\n(?=\n\n)', 'closing_brief_catchup').group(0)
 want('send_post_close_alerts(catchup=True)' in cb_src,
-     '캐치업이 장 끝난 뒤 알림을 안 잡는다 — 16:00 에 자고 있었으면 넷이 통째로 사라진다')
+     '캐치업이 장 끝난 뒤 알림을 안 잡는다 — 16:00 에 자고 있었으면 통째로 사라진다')
+for fn in ('alert_closing_summary', '_send_agent_close_picks'):
+    want(not re.search(rf'\b{fn}\b(?!\()', pc_src.split('def send_post_close_alerts', 1)[1]),
+         f'{fn} 가 아직 16:00 묶음에 있다 — 2026-11-30 에 뺐다')
 
 EV: list = []                 # 텔레그램으로 나간 순서
 PC_STATE: dict = {}
@@ -293,12 +300,14 @@ def _reset(day=(2026, 10, 8, 16, 0)):
     NOW[0] = datetime(*day, tzinfo=KST)
 
 
-ALL = ['요약', '수급', '리비전', 'AI']
+ALL = ['수급', '리비전']
 
-# 16:00 cron — 시황이 먼저, 그다음 넷이 정해진 순서로
+# 16:00 cron — 시황이 먼저, 그다음 수급 · 리비전 순서로 (요약·AI 는 안 나간다)
 _reset()
 want(send_pc() is True, '16:00 장 끝난 뒤 알림이 다 끝났다고 안 한다')
-want(EV == ['시황'] + ALL, f'16:00 순서가 다르다 — 시황 먼저, 그다음 요약·수급·리비전·AI {EV}')
+want(EV == ['시황'] + ALL, f'16:00 순서가 다르다 — 시황 먼저, 그다음 수급·리비전 {EV}')
+want(PC_STATE.get('post_close_sent') == '2026-10-08:flow,revision',
+     f'완료 표시가 이상하다 — {PC_STATE.get("post_close_sent")!r}')
 want(BACKUPS, '보낸 표시를 곧바로 백업하지 않는다 — 재배포 뒤 같은 알림이 또 나간다')
 # 같은 날 다시 불려도(캐치업 · 수동 트리거) 아무것도 다시 안 나간다
 EV.clear(); BACKUPS.clear()
@@ -309,16 +318,30 @@ want(not BACKUPS, '새로 보낸 게 없는데 백업했다')
 # 하나가 실패(False)·예외여도 나머지는 나가고, 실패한 것만 캐치업이 다시 보낸다
 _reset()
 STEP_OK['수급'] = 'boom'
-STEP_OK['리비전'] = False
 want(send_pc() is False, '실패가 있는데 다 끝났다고 한다')
-want(EV == ['시황', '요약', 'AI'], f'하나가 실패해 뒤가 끊겼다 — {EV}')
-want(PC_STATE.get('post_close_sent') == '2026-10-08:summary,agent',
+want(EV == ['시황', '리비전'], f'하나가 실패해 뒤가 끊겼다 — {EV}')
+want(PC_STATE.get('post_close_sent') == '2026-10-08:revision',
      f'알림별 기록이 이상하다 — {PC_STATE.get("post_close_sent")!r}')
 EV.clear()
 STEP_OK['수급'] = True
 NOW[0] = datetime(2026, 10, 8, 16, 35, tzinfo=KST)
 want(catchup() is False, '시황은 이미 나갔는데 캐치업이 시황을 보냈다고 한다')
 want(EV == ['수급'], f'캐치업이 실패한 것만 다시 보내지 않는다 — {EV}')
+EV.clear()
+catchup()
+want(EV == [], f'다 끝난 뒤에도 캐치업이 보냈다 — {EV}')
+
+# 둘 다 실패한 날 — 캐치업이 하나씩 끝내 간다
+_reset()
+STEP_OK['수급'] = False
+STEP_OK['리비전'] = 'boom'
+want(send_pc() is False and EV == ['시황'], f'둘 다 실패했는데 뭔가 나갔다 — {EV}')
+want('post_close_sent' not in PC_STATE, '아무 알림도 못 끝냈는데 기록을 찍었다')
+EV.clear()
+STEP_OK['수급'] = True
+NOW[0] = datetime(2026, 10, 8, 16, 35, tzinfo=KST)
+catchup()
+want(EV == ['수급'], f'첫 캐치업이 끝낼 수 있는 것만 보내지 않는다 — {EV}')
 EV.clear()
 STEP_OK['리비전'] = True
 NOW[0] = datetime(2026, 10, 8, 17, 5, tzinfo=KST)
