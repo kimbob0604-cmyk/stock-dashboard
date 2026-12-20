@@ -11725,22 +11725,39 @@ def _load_dart_corp_code_map() -> dict:
         _DART_CORP_MAP_CACHE = {}
         return _DART_CORP_MAP_CACHE
     try:
-        import requests as _rq, io as _io, zipfile as _zf
+        import requests as _rq, tempfile as _tf, zipfile as _zf
         import xml.etree.ElementTree as _ET
-        r = _rq.get("https://opendart.fss.or.kr/api/corpCode.xml",
-                    params={"crtfc_key": dart_key}, timeout=30)
-        if r.status_code != 200 or len(r.content) < 1000:
-            _DART_CORP_MAP_CACHE = {}
-            return _DART_CORP_MAP_CACHE
-        z = _zf.ZipFile(_io.BytesIO(r.content))
-        xml_data = z.read(z.namelist()[0])
-        root = _ET.fromstring(xml_data)
+        # 메모리 절약 (2026-12-21): Render 무료플랜 512MB 에서 zip 전체 + XML 전체 +
+        # 트리 전체를 한꺼번에 올리면 새벽 3시 갱신 때 OOM 으로 워커가 죽었다.
+        # zip 은 임시 파일로 흘려받고, XML 은 <list> 단위로 읽고 바로 버린다.
         mapping: dict[str, str] = {}
-        for corp in root.findall(".//list"):
-            sc = (corp.findtext("stock_code") or "").strip()
-            cc = (corp.findtext("corp_code") or "").strip()
-            if sc and cc:
-                mapping[sc] = cc
+        with _tf.TemporaryFile() as tmp:
+            with _rq.get("https://opendart.fss.or.kr/api/corpCode.xml",
+                         params={"crtfc_key": dart_key}, timeout=30,
+                         stream=True) as r:
+                if r.status_code != 200:
+                    _DART_CORP_MAP_CACHE = {}
+                    return _DART_CORP_MAP_CACHE
+                for chunk in r.iter_content(chunk_size=256 * 1024):
+                    if chunk:
+                        tmp.write(chunk)
+            if tmp.tell() < 1000:
+                _DART_CORP_MAP_CACHE = {}
+                return _DART_CORP_MAP_CACHE
+            tmp.seek(0)
+            with _zf.ZipFile(tmp) as z, z.open(z.namelist()[0]) as xf:
+                root = None
+                for ev, el in _ET.iterparse(xf, events=("start", "end")):
+                    if root is None:
+                        root = el
+                        continue
+                    if ev != "end" or el.tag != "list":
+                        continue
+                    sc = (el.findtext("stock_code") or "").strip()
+                    cc = (el.findtext("corp_code") or "").strip()
+                    if sc and cc:
+                        mapping[sc] = cc
+                    root.clear()   # 읽은 <list> 를 트리에서 떼어 메모리를 돌려준다
         cache_file.parent.mkdir(exist_ok=True)
         cache_file.write_text(json.dumps(mapping, ensure_ascii=False),
                               encoding="utf-8")

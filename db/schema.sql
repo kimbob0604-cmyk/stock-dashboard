@@ -252,3 +252,112 @@ CREATE TABLE IF NOT EXISTS alltime_high (
     complete     INTEGER NOT NULL DEFAULT 0,
     updated_at   TEXT
 );
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Step 4-7-A 어닝 서프라이즈 표 (2026-12-21)
+-- 원래 migrations/005_step4_7_earnings.py 를 손으로 돌려야만 생겼다. Render 는
+-- 배포·재시작 때 디스크가 새로 깔리고 마이그레이션을 돌리지 않아, 어닝 파이프가
+-- 5분마다 'no such table: earnings_actual' 로 멈춰 있었다. 같은 DDL 을 여기 두어
+-- 부팅 init_db 때 항상 만들어지게 한다 (IF NOT EXISTS 라 기존 표는 그대로).
+-- alert_history_v2 컬럼 추가(ALTER)는 마이그레이션에 그대로 둔다.
+-- ─────────────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS index_universe (
+    stock_code TEXT NOT NULL,
+    source TEXT NOT NULL,
+    rank INTEGER,
+    market_cap REAL,
+    added_date TEXT NOT NULL,
+    removed_date TEXT,
+    is_active INTEGER DEFAULT 1,
+    PRIMARY KEY (stock_code, source)
+);
+CREATE INDEX IF NOT EXISTS idx_iu_active ON index_universe(is_active, source);
+
+CREATE TABLE IF NOT EXISTS consensus_quarterly (
+    stock_code TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    quarter INTEGER NOT NULL,
+    revenue_consensus REAL,
+    revenue_high REAL,
+    revenue_low REAL,
+    op_consensus REAL,
+    op_high REAL,
+    op_low REAL,
+    ni_consensus REAL,
+    eps_consensus REAL,
+    analyst_count INTEGER,
+    source TEXT,
+    collected_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (stock_code, year, quarter)
+);
+CREATE INDEX IF NOT EXISTS idx_cq_yq ON consensus_quarterly(year, quarter);
+CREATE INDEX IF NOT EXISTS idx_cq_collected ON consensus_quarterly(collected_at DESC);
+
+CREATE TABLE IF NOT EXISTS earnings_actual (
+    stock_code TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    quarter INTEGER NOT NULL,
+    source_type TEXT NOT NULL,
+    disclosure_id TEXT,
+    disclosure_date TEXT,
+    disclosure_title TEXT,
+    revenue REAL,
+    operating_profit REAL,
+    net_income REAL,
+    eps REAL,
+    revenue_yoy_pct REAL,
+    op_yoy_pct REAL,
+    is_consolidated INTEGER DEFAULT 1,
+    parsed_at TEXT NOT NULL,
+    raw_html_path TEXT,
+    PRIMARY KEY (stock_code, year, quarter, source_type)
+);
+CREATE INDEX IF NOT EXISTS idx_ea_yq ON earnings_actual(year, quarter);
+CREATE INDEX IF NOT EXISTS idx_ea_date ON earnings_actual(disclosure_date DESC);
+CREATE INDEX IF NOT EXISTS idx_ea_source ON earnings_actual(source_type, disclosure_date DESC);
+
+CREATE TABLE IF NOT EXISTS earnings_surprise (
+    stock_code TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    quarter INTEGER NOT NULL,
+    revenue_consensus REAL,
+    op_consensus REAL,
+    revenue_actual REAL,
+    op_actual REAL,
+    revenue_surprise_pct REAL,
+    op_surprise_pct REAL,
+    signal TEXT,
+    priority INTEGER,
+    alert_sent INTEGER DEFAULT 0,
+    alert_sent_at TEXT,
+    alert_message_preview TEXT,
+    triggers TEXT,
+    note TEXT,
+    calculated_at TEXT NOT NULL,
+    PRIMARY KEY (stock_code, year, quarter)
+);
+CREATE INDEX IF NOT EXISTS idx_es_signal ON earnings_surprise(signal, priority);
+CREATE INDEX IF NOT EXISTS idx_es_alert ON earnings_surprise(alert_sent, alert_sent_at);
+CREATE INDEX IF NOT EXISTS idx_es_calculated ON earnings_surprise(calculated_at DESC);
+
+CREATE TABLE IF NOT EXISTS earnings_alert_queue (
+    stock_code TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    quarter INTEGER NOT NULL,
+    expected_announce_date TEXT,
+    confidence TEXT,
+    pre_alert_d3_sent INTEGER DEFAULT 0,
+    pre_alert_d3_sent_at TEXT,
+    pre_alert_d1_sent INTEGER DEFAULT 0,
+    pre_alert_d1_sent_at TEXT,
+    actual_announce_date TEXT,
+    queue_resolved INTEGER DEFAULT 0,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (stock_code, year, quarter)
+);
+CREATE INDEX IF NOT EXISTS idx_eaq_pending ON earnings_alert_queue(queue_resolved, expected_announce_date);
+CREATE INDEX IF NOT EXISTS idx_eaq_d1 ON earnings_alert_queue(pre_alert_d1_sent, expected_announce_date)
+    WHERE queue_resolved = 0;
