@@ -361,3 +361,36 @@ CREATE TABLE IF NOT EXISTS earnings_alert_queue (
 CREATE INDEX IF NOT EXISTS idx_eaq_pending ON earnings_alert_queue(queue_resolved, expected_announce_date);
 CREATE INDEX IF NOT EXISTS idx_eaq_d1 ON earnings_alert_queue(pre_alert_d1_sent, expected_announce_date)
     WHERE queue_resolved = 0;
+
+-- Step 4 알림 이력 (migrations/004 + 005 컬럼 + 어닝 알림이 쓰는 signal/priority/
+-- message_preview). 어닝 알림은 보낸 뒤 여기 한 줄을 남긴다 (2026-12-21).
+CREATE TABLE IF NOT EXISTS alert_history_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stock_code TEXT NOT NULL,
+    stock_name TEXT,
+    alert_type TEXT NOT NULL,
+    alert_score REAL,
+    theme_id TEXT,
+    layer_id TEXT,
+    segment_id TEXT,
+    is_bottleneck INTEGER DEFAULT 0,
+    payload TEXT,
+    signal TEXT,
+    priority INTEGER,
+    message_preview TEXT,
+    sent_at TEXT DEFAULT (datetime('now', 'localtime')),
+    sent_status TEXT DEFAULT 'PENDING',
+    telegram_message_id TEXT,
+    error_message TEXT,
+    price_at_alert REAL,
+    performance_3d REAL,
+    performance_5d REAL,
+    performance_7d REAL,
+    performance_30d REAL,
+    tracking_completed INTEGER DEFAULT 0,
+    tracked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_alert2_stock_type ON alert_history_v2(stock_code, alert_type);
+CREATE INDEX IF NOT EXISTS idx_alert2_sent ON alert_history_v2(sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alert2_dedupe ON alert_history_v2(stock_code, alert_type, sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ahv2_tracking ON alert_history_v2(tracking_completed, sent_at);

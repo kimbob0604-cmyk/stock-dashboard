@@ -160,14 +160,21 @@ def send_earnings_alert(stock_code: str, year: int, quarter: int,
         SET alert_sent = 1, alert_sent_at = ?, alert_message_preview = ?
         WHERE stock_code = ? AND year = ? AND quarter = ?
     """, (now_iso, message[:500], stock_code, year, quarter))
+    # 보낸 표시는 먼저 확정한다 (2026-12-21). 아래 이력 INSERT 가 실패하면 전에는
+    # UPDATE 까지 롤백돼, 같은 알림이 5분마다 다시 나갈 수 있었다.
+    conn.commit()
 
     # 발송 시점 가격 (성과 추적 baseline = price_at_alert)
-    cur.execute("SELECT close FROM ohlcv WHERE code = ? ORDER BY date DESC LIMIT 1",
-                (stock_code,))
-    price_row = cur.fetchone()
-    baseline_price = price_row['close'] if price_row else None
+    try:
+        cur.execute("SELECT close FROM ohlcv WHERE code = ? ORDER BY date DESC LIMIT 1",
+                    (stock_code,))
+        price_row = cur.fetchone()
+        baseline_price = price_row['close'] if price_row else None
+    except sqlite3.Error:
+        baseline_price = None
 
-    cur.execute("""
+    try:
+        cur.execute("""
         INSERT INTO alert_history_v2 (
             stock_code, stock_name, alert_type, signal, priority,
             sent_at, sent_status, telegram_message_id,
@@ -179,8 +186,10 @@ def send_earnings_alert(stock_code: str, year: int, quarter: int,
         stock_code, stock_name, surprise['signal'], surprise['priority'],
         now_iso, str(send_result.get('message_id') or ''),
         baseline_price, message[:500],
-    ))
-    conn.commit()
+        ))
+        conn.commit()
+    except sqlite3.Error as exc:
+        print(f"  ⚠️ alert_history_v2 기록 실패 (발송은 완료): {exc}")
     conn.close()
 
     return {
@@ -197,6 +206,32 @@ def send_earnings_alert(stock_code: str, year: int, quarter: int,
 # ============================================================
 # 3. 일괄 발송
 # ============================================================
+
+def skip_stale_alerts(max_age_days: int = 2) -> int:
+    """공시일이 max_age_days 보다 오래된 미발송 서프라이즈를 '보낸 것'으로 닫는다.
+
+    되살리기(backfill)나 부팅 직후 7일치 재처리로 지난 공시가 한꺼번에 분류돼도
+    텔레그램이 몰리지 않게 한다 (2026-12-21). 닫은 건수를 돌려준다."""
+    cutoff = (datetime.now() - timedelta(days=max_age_days)).strftime('%Y%m%d')
+    conn = _get_db()
+    try:
+        cur = conn.execute("""
+            UPDATE earnings_surprise
+            SET alert_sent = 1, alert_sent_at = ?,
+                alert_message_preview = '[skip] 지난 공시 — 알림 생략'
+            WHERE alert_sent = 0
+              AND (
+                SELECT MAX(ea.disclosure_date) FROM earnings_actual ea
+                WHERE ea.stock_code = earnings_surprise.stock_code
+                  AND ea.year = earnings_surprise.year
+                  AND ea.quarter = earnings_surprise.quarter
+              ) < ?
+        """, (datetime.now().isoformat(), cutoff))
+        conn.commit()
+        return cur.rowcount or 0
+    finally:
+        conn.close()
+
 
 def send_pending_alerts(max_count: int = 20, dry_run: bool = False) -> Dict:
     conn = _get_db()
