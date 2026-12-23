@@ -117,10 +117,7 @@ except SystemExit:
 path = os.path.join(tempfile.mkdtemp(), 't.db')
 c = sqlite3.connect(path)
 c.executescript((ROOT / 'db' / 'schema.sql').read_text(encoding='utf-8'))
-c.execute("""CREATE TABLE IF NOT EXISTS earnings_actual (stock_code TEXT, year INTEGER, quarter INTEGER,
-  source_type TEXT, disclosure_id TEXT, disclosure_date TEXT, disclosure_title TEXT,
-  revenue REAL, operating_profit REAL, net_income REAL, eps REAL,
-  revenue_yoy_pct REAL, op_yoy_pct REAL)""")
+# earnings_actual 은 이제 schema.sql 이 만든다 (parsed_at NOT NULL 포함, 2026-12-21)
 rows = [
     ('20261030000001', '005930', '삼성전자', '연결재무제표기준영업(잠정)실적(공정공시)', 'high', '20261030', 8),
     ('20261030000002', '000660', 'SK하이닉스', '현금ㆍ현물배당결정', 'medium', '20261030', 5),
@@ -132,8 +129,9 @@ c.executemany("INSERT INTO disclosure_history (rcept_no, stock_code, corp_name, 
               "rcept_dt, score) VALUES (?,?,?,?,?,?,?)", rows)
 c.execute("INSERT INTO stocks (code, name, market, market_cap) VALUES ('005930','삼성전자','',3e14)")
 c.execute("INSERT INTO earnings_actual (stock_code, year, quarter, source_type, disclosure_id, "
-          "revenue, operating_profit, net_income, revenue_yoy_pct, op_yoy_pct) "
-          "VALUES ('005930', 2026, 3, 'DART_PRELIMINARY', '20261030000001', 86000000, 12100000, 10000000, 8.5, 32.1)")
+          "revenue, operating_profit, net_income, revenue_yoy_pct, op_yoy_pct, parsed_at) "
+          "VALUES ('005930', 2026, 3, 'DART_PRELIMINARY', '20261030000001', 86000000, 12100000, 10000000, 8.5, 32.1, "
+          "'2026-10-30T16:00:00')")
 c.commit()
 c.close()
 

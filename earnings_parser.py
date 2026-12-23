@@ -426,6 +426,102 @@ def process_disclosure(rcept_no: str, stock_code: str, rcept_dt: str,
 
 
 # ============================================================
+# 5-b. 빠진 기간 되살리기 (2026-12-21)
+# ============================================================
+# Render 무료플랜은 배포·재시작 때 디스크가 새로 깔린다. earnings_actual 이 비면
+# 5분 파이프는 최근 7일만 보므로 그 앞 기록은 영영 비어 있었다. disclosure_history 는
+# 저녁·주말 공시를 놓치기도 해서, DART 공시목록(거래소공시 I / 공정공시 I002)을
+# 직접 날짜로 훑어 잠정실적을 다시 파싱한다. 알림은 보내지 않는다 — 지난 공시의
+# 알림은 send 쪽 skip_stale_alerts 가 발송 전에 걸러낸다.
+
+DART_LIST_URL = 'https://opendart.fss.or.kr/api/list.json'
+
+
+def _dart_list_preliminaries(bgn_de: str, end_de: str, max_pages: int = 60,
+                             fetch=None) -> list:
+    """bgn_de~end_de(YYYYMMDD, 회사 미지정이라 최대 3개월) 공정공시 중 잠정실적만.
+
+    반환: [{'rcept_no','stock_code','rcept_dt','title'}...]. fetch 는 시험용 주입."""
+    if fetch is None:
+        def fetch(params):
+            from urllib.parse import urlencode
+            with urllib.request.urlopen(f"{DART_LIST_URL}?{urlencode(params)}",
+                                        timeout=15) as r:
+                return json.loads(r.read().decode('utf-8'))
+    out = []
+    page = 1
+    while page <= max_pages:
+        data = fetch({
+            'crtfc_key': DART_API_KEY, 'bgn_de': bgn_de, 'end_de': end_de,
+            'pblntf_ty': 'I', 'pblntf_detail_ty': 'I002',
+            'page_no': page, 'page_count': 100,
+        })
+        if (data or {}).get('status') != '000':
+            break   # 013 = 결과 없음, 020 = 한도 초과 등
+        for it in data.get('list') or []:
+            title = it.get('report_nm') or ''
+            code = (it.get('stock_code') or '').strip()
+            if code and classify_disclosure_type(title):
+                out.append({'rcept_no': it.get('rcept_no'), 'stock_code': code,
+                            'rcept_dt': it.get('rcept_dt'), 'title': title})
+        if page >= int(data.get('total_page') or 1):
+            break
+        page += 1
+    return out
+
+
+def backfill_preliminaries(days_back: int = 30, max_docs: int = 300,
+                           sleep_s: float = 0.3, list_fetch=None,
+                           process=None) -> Dict:
+    """최근 days_back 일 잠정실적 중 아직 DB 에 없는 것만 본문을 받아 저장.
+
+    텔레그램은 보내지 않는다. 결과 dict 를 돌려준다."""
+    import time
+    from datetime import timedelta
+    if not DART_API_KEY and list_fetch is None:
+        return {'ok': False, 'reason': 'DART_API_KEY 없음'}
+    process = process or process_disclosure
+
+    end = datetime.now()
+    start = end - timedelta(days=days_back)
+    targets, seen = [], set()
+    win_start = start
+    while win_start <= end:                       # 3개월 제한 → 89일씩 끊는다
+        win_end = min(win_start + timedelta(days=89), end)
+        for t in _dart_list_preliminaries(win_start.strftime('%Y%m%d'),
+                                          win_end.strftime('%Y%m%d'),
+                                          fetch=list_fetch):
+            if t['rcept_no'] and t['rcept_no'] not in seen:
+                seen.add(t['rcept_no'])
+                targets.append(t)
+        win_start = win_end + timedelta(days=1)
+
+    conn = _get_db()
+    try:
+        done = {r[0] for r in conn.execute(
+            "SELECT disclosure_id FROM earnings_actual WHERE disclosure_id IS NOT NULL")}
+    finally:
+        conn.close()
+    todo = [t for t in targets if t['rcept_no'] not in done]
+    todo.sort(key=lambda t: t['rcept_dt'] or '', reverse=True)   # 최근 것부터
+    todo = todo[:max_docs]
+
+    counts: Dict[str, int] = {}
+    for i, t in enumerate(todo):
+        try:
+            r = process(t['rcept_no'], t['stock_code'], t['rcept_dt'], t['title'])
+            st = r.get('status', 'ERROR')
+        except Exception:
+            st = 'ERROR'
+        counts[st] = counts.get(st, 0) + 1
+        if sleep_s and i + 1 < len(todo):
+            time.sleep(sleep_s)                   # DART 호출 간격
+    return {'ok': True, 'days_back': days_back, 'listed': len(targets),
+            'already': len(targets) - len([t for t in targets if t['rcept_no'] not in done]),
+            'processed': len(todo), 'counts': counts}
+
+
+# ============================================================
 # 6. 유니버스 종목 일괄 처리 (검증용)
 # ============================================================
 

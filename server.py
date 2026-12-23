@@ -8090,6 +8090,20 @@ def _startup():
                 log.info("[DB복원] skip: %s", r.get("reason"))
         except Exception as exc:
             log.debug("[DB복원] 모듈 로드 실패: %s", exc)
+        # 어닝 기록 되살리기 — 복원 뒤에도 earnings_actual 이 비어 있으면(디스크가
+        # 새로 깔린 배포·재시작) 최근 30일 잠정실적을 DART 에서 다시 받는다.
+        # 알림은 보내지 않는다 (2026-12-21)
+        try:
+            if os.getenv("DART_API_KEY"):
+                with _get_db() as _c:
+                    _n_ea = _c.execute("SELECT COUNT(*) FROM earnings_actual").fetchone()[0]
+                if _n_ea == 0:
+                    import threading as _th
+                    _th.Thread(target=_earnings_backfill_job, args=(30,),
+                               daemon=True, name="earnings-backfill").start()
+                    log.info("[어닝 되살리기] earnings_actual 비어 있음 → 최근 30일 백그라운드 시작")
+        except Exception as exc:
+            log.debug("[어닝 되살리기] 부팅 확인 실패: %s", exc)
         # US 캐시 → DB 동기화 (재시작 시 stocks 테이블 stale 방지)
         try:
             r = sync_us_market_to_db_from_cache()
@@ -8670,7 +8684,15 @@ def _startup():
                         log.debug("[어닝 classify] %s: %s", u['stock_code'], exc)
 
                 # Step 3: surprise priority 1~3 + alert_sent=0 → 텔레그램
-                from earnings_telegram_sender import send_pending_alerts
+                from earnings_telegram_sender import send_pending_alerts, skip_stale_alerts
+                # 지난 공시(2일 넘은 것)는 보내지 않고 닫는다 — 되살리기·부팅 7일 재처리 때
+                # 알림이 몰리지 않게 (2026-12-21)
+                try:
+                    _skipped = skip_stale_alerts(max_age_days=2)
+                    if _skipped:
+                        log.info("[어닝 파이프] 지난 공시 알림 %d건 생략", _skipped)
+                except Exception as exc:
+                    log.debug("[어닝 파이프] stale skip 실패: %s", exc)
                 send_result = send_pending_alerts(max_count=10, dry_run=False) \
                     if classified_n > 0 or parsed_n > 0 else {'success': 0, 'failed': 0}
 
@@ -9698,6 +9720,38 @@ def api_ops_ohlcv_fill():
                      daemon=True, name="ohlcv-fill").start()
     return jsonify({"ok": True, "message": "백그라운드 일봉 채움 시작",
                     "force": force})
+
+
+_EARNINGS_BACKFILL_LOCK = threading.Lock()
+
+
+def _earnings_backfill_job(days_back: int = 30):
+    """빠진 잠정실적 되살리기 (백그라운드). 동시에 하나만 돈다. 텔레그램 없음."""
+    if not _EARNINGS_BACKFILL_LOCK.acquire(blocking=False):
+        log.info("[어닝 되살리기] 이미 도는 중 — skip")
+        return
+    try:
+        from earnings_parser import backfill_preliminaries
+        r = backfill_preliminaries(days_back=days_back)
+        log.info("[어닝 되살리기] %s", r)
+    except Exception as exc:
+        log.warning("[어닝 되살리기 에러] %s", exc)
+    finally:
+        _EARNINGS_BACKFILL_LOCK.release()
+
+
+@app.route("/api/ops/earnings/backfill", methods=["POST"])
+@require_ops_token
+def api_ops_earnings_backfill():
+    """빠진 어닝 기록 되살리기 (백그라운드). `?days=30` (1~89)."""
+    try:
+        days = max(1, min(89, int(request.args.get("days") or 30)))
+    except ValueError:
+        days = 30
+    threading.Thread(target=_earnings_backfill_job, args=(days,),
+                     daemon=True, name="earnings-backfill").start()
+    return jsonify({"ok": True, "message": "백그라운드 어닝 되살리기 시작",
+                    "days": days})
 
 
 @app.route("/api/ops/brief/closing", methods=["POST"])
@@ -11725,22 +11779,39 @@ def _load_dart_corp_code_map() -> dict:
         _DART_CORP_MAP_CACHE = {}
         return _DART_CORP_MAP_CACHE
     try:
-        import requests as _rq, io as _io, zipfile as _zf
+        import requests as _rq, tempfile as _tf, zipfile as _zf
         import xml.etree.ElementTree as _ET
-        r = _rq.get("https://opendart.fss.or.kr/api/corpCode.xml",
-                    params={"crtfc_key": dart_key}, timeout=30)
-        if r.status_code != 200 or len(r.content) < 1000:
-            _DART_CORP_MAP_CACHE = {}
-            return _DART_CORP_MAP_CACHE
-        z = _zf.ZipFile(_io.BytesIO(r.content))
-        xml_data = z.read(z.namelist()[0])
-        root = _ET.fromstring(xml_data)
+        # 메모리 절약 (2026-12-21): Render 무료플랜 512MB 에서 zip 전체 + XML 전체 +
+        # 트리 전체를 한꺼번에 올리면 새벽 3시 갱신 때 OOM 으로 워커가 죽었다.
+        # zip 은 임시 파일로 흘려받고, XML 은 <list> 단위로 읽고 바로 버린다.
         mapping: dict[str, str] = {}
-        for corp in root.findall(".//list"):
-            sc = (corp.findtext("stock_code") or "").strip()
-            cc = (corp.findtext("corp_code") or "").strip()
-            if sc and cc:
-                mapping[sc] = cc
+        with _tf.TemporaryFile() as tmp:
+            with _rq.get("https://opendart.fss.or.kr/api/corpCode.xml",
+                         params={"crtfc_key": dart_key}, timeout=30,
+                         stream=True) as r:
+                if r.status_code != 200:
+                    _DART_CORP_MAP_CACHE = {}
+                    return _DART_CORP_MAP_CACHE
+                for chunk in r.iter_content(chunk_size=256 * 1024):
+                    if chunk:
+                        tmp.write(chunk)
+            if tmp.tell() < 1000:
+                _DART_CORP_MAP_CACHE = {}
+                return _DART_CORP_MAP_CACHE
+            tmp.seek(0)
+            with _zf.ZipFile(tmp) as z, z.open(z.namelist()[0]) as xf:
+                root = None
+                for ev, el in _ET.iterparse(xf, events=("start", "end")):
+                    if root is None:
+                        root = el
+                        continue
+                    if ev != "end" or el.tag != "list":
+                        continue
+                    sc = (el.findtext("stock_code") or "").strip()
+                    cc = (el.findtext("corp_code") or "").strip()
+                    if sc and cc:
+                        mapping[sc] = cc
+                    root.clear()   # 읽은 <list> 를 트리에서 떼어 메모리를 돌려준다
         cache_file.parent.mkdir(exist_ok=True)
         cache_file.write_text(json.dumps(mapping, ensure_ascii=False),
                               encoding="utf-8")
