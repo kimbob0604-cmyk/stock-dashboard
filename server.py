@@ -8475,8 +8475,8 @@ def _startup():
         # 1) 장중 5분 간격 KR 실시간 스캔 (SQLite 기반 ~1초)
         def _stage2_realtime_kr():
             # 장외 시간이면 스킵 (cron만으로 부족 — 공휴일 체크)
-            if not is_market_hours():
-                log.debug("[Stage 2 realtime] 장외 시간 — 스킵")
+            if not is_market_hours() or not _krx_trading_today():
+                log.debug("[Stage 2 realtime] 장외 시간·휴장일 — 스킵")
                 return
             with _discover_lock:
                 if _discover_state["status"] in ("starting", "running"):
@@ -8485,7 +8485,11 @@ def _startup():
                           message="장중 자동 스캔…",
                           started_at=now_kst().strftime("%Y-%m-%d %H:%M:%S"))
             try:
-                _run_stage2_kr()
+                # 장중 5분 스캔은 SQLite 에 있는 것만 쓴다(HTTP 폴백 없음).
+                # 디스크가 새로 깔린 날 2,500여 종목을 종목마다 /api/chart·
+                # /api/financial·/api/flow 로 받으려다 한 회차가 1시간 넘게
+                # 돌고 512MB 를 넘겼다(2026-12-31 15:18 OOM).
+                _run_stage2_kr(db_only=True)
             except Exception as exc:
                 log.debug("stage2 realtime kr fail: %s", exc)
             finally:
@@ -8502,8 +8506,8 @@ def _startup():
         def _auto_stage2_scan():
             # 주말/공휴일 보조 가드
             wd = now_kst().weekday()
-            if wd >= 5:
-                log.debug("[자동 스캔] 주말 — 스킵")
+            if wd >= 5 or not _krx_trading_today():
+                log.info("[자동 스캔] 주말·휴장일 — 스킵")
                 return
             with _discover_lock:
                 if _discover_state["status"] in ("starting", "running"):
@@ -13251,8 +13255,20 @@ def _stage2_scoring_worker(market: str):
                 log.warning("[discover] finally 블록에서 running → done 강제 전환")
 
 
-def _run_stage2_kr() -> list | None:
-    """KR Stage 2 실행. 성공 시 items 리스트, 실패 시 None (state error 설정)."""
+def _krx_trading_today() -> bool:
+    """오늘(KST)이 KRX 거래일인지. 달력을 못 읽으면 평일이면 거래일로 본다."""
+    try:
+        return bool(_krx_cal.Calendar().is_trading_day(now_kst().date()))
+    except Exception:                                    # noqa: BLE001
+        return now_kst().weekday() < 5
+
+
+def _run_stage2_kr(db_only: bool = False) -> list | None:
+    """KR Stage 2 실행. 성공 시 items 리스트, 실패 시 None (state error 설정).
+
+    db_only=True 면 상세 데이터를 SQLite 에서만 읽고 HTTP 폴백을 하지 않는다
+    (장중 5분 스캔용 — 한 회차가 5분 안에 끝나야 한다).
+    """
     _discover_set(phase="kr_stage1", message="🇰🇷 Stage 1 프리필터 실행 중…")
     stage1 = _stage1_prefilter_kr()
     if "error" in stage1:
@@ -13317,17 +13333,18 @@ def _run_stage2_kr() -> list | None:
                 if chart:
                     _db_hits[0] += 1
 
-            # DB에 없으면 HTTP 폴백 — 장외에는 pykrx 호출 스킵
-            if not chart.get("rsi_macd"):
-                if _market_open:
-                    chart = _call_api_internal(f"/api/chart/{code}") or {}
-                _http_falls[0] += 1
-            if not fin.get("per") and not fin.get("pbr"):
-                if _market_open:
-                    fin = _call_api_internal(f"/api/financial/{code}") or {}
-            # flow는 staleness 발생 시(주말/공휴일 포함) HTTP 폴백 — /api/flow 자체가 60분 캐시
-            if not flow.get("foreign_value"):
-                flow = _call_api_internal(f"/api/flow/{code}") or {}
+            if not db_only:
+                # DB에 없으면 HTTP 폴백 — 장외에는 pykrx 호출 스킵
+                if not chart.get("rsi_macd"):
+                    if _market_open:
+                        chart = _call_api_internal(f"/api/chart/{code}") or {}
+                    _http_falls[0] += 1
+                if not fin.get("per") and not fin.get("pbr"):
+                    if _market_open:
+                        fin = _call_api_internal(f"/api/financial/{code}") or {}
+                # flow는 staleness 발생 시(주말/공휴일 포함) HTTP 폴백 — /api/flow 자체가 60분 캐시
+                if not flow.get("foreign_value"):
+                    flow = _call_api_internal(f"/api/flow/{code}") or {}
         except Exception as exc:
             log.debug("stage2 kr fetch fail %s: %s", code, exc)
         _fetch_done[0] += 1
