@@ -4339,10 +4339,33 @@ def _load_naver_universe() -> dict:
 
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
+        _ensure_universe_codes(data)
         _UNI_CACHE.update({"data": data, "mtime": mt, "path": str(target)})
         return data
     except Exception:
         return _UNI_CACHE["data"] or {}
+
+
+def _ensure_universe_codes(uni: dict) -> int:
+    """stocks 의 각 항목에 'code' 를 채운다 (딕셔너리 키가 곧 종목코드).
+
+    스크랩 빌드(_build_naver_universe_background)는 항목마다 code 를 넣지만
+    커밋된 시드(data/naver_universe_seed.json)는 키에만 코드가 있고 항목엔 없다.
+    Render 가 재시작해 cache/ 가 비면 시드로 떨어지고, 가격 갱신이 그 모양
+    그대로 cache/naver_universe_<오늘>.json 을 써서 08:00 스크랩 빌드마저
+    '이미 존재' 로 건너뛴다. 그 뒤로 s["code"] 를 읽는 국내 Stage 1 이
+    KeyError 로 매번 멈추고(2026-12-17~) 국내 Stage 2 결과가 0건이 됐다.
+    읽을 때 한 번 채워 두면 가격 갱신이 쓰는 캐시 파일에도 code 가 남는다.
+    """
+    stocks = (uni or {}).get("stocks")
+    if not isinstance(stocks, dict):
+        return 0
+    filled = 0
+    for key, info in stocks.items():
+        if isinstance(info, dict) and not info.get("code"):
+            info["code"] = key
+            filled += 1
+    return filled
 
 
 @app.route("/api/sectors")
@@ -10337,8 +10360,9 @@ def _stage1_prefilter_kr(min_volume_mn: int = 1, top_k: int = 2600) -> dict:
     # KRX 마켓 분류 로드 (KOSPI/KOSDAQ 분리용)
     krx_stocks = _get_krx_all_stocks_cached()
 
-    # 거래대금 필터 적용 후 남은 종목만 랭킹
-    eligible = [s for s in stocks_map.values()
+    # 거래대금 필터 적용 후 남은 종목만 랭킹.
+    # code 는 딕셔너리 키에서 채운다 — 시드에서 온 항목엔 code 가 없다.
+    eligible = [{**s, "code": s.get("code") or k} for k, s in stocks_map.items()
                 if (s.get("volume_mn") or 0) >= min_volume_mn]
 
     # ETF/ETN/펀드/선물 제외: DB is_etf 컬럼 우선, 없으면 이름 패턴
